@@ -19,8 +19,8 @@ class FilterTests(unittest.TestCase):
         self.assertEqual(run("Good. Bad spam.\n", "spam"), "Good.\n")
 
     def test_paragraph(self):
-        self.assertEqual(run("One.\n\nTwo spam. More.\n\nThree.\n", "spam", paragraphs=True), "One.\n\nThree.\n")
-        self.assertEqual(run("Spam.\n\nTwo.\n\nSpam.", "spam", paragraphs=True), "Two.")
+        self.assertEqual(run("One.\n\nTwo spam. More.\n\nThree.\n", "spam", unit="paragraph"), "One.\n\nThree.\n")
+        self.assertEqual(run("Spam.\n\nTwo.\n\nSpam.", "spam", unit="paragraph"), "Two.")
 
     def test_fully_removed_paragraph_leaves_no_gap(self):
         self.assertEqual(run("One.\n\nSpam.\n\nThree.", "spam"), "One.\n\nThree.")
@@ -53,7 +53,34 @@ class FilterTests(unittest.TestCase):
         self.assertEqual(run("# Title\nSpam here", "spam"), "# Title")
 
     def test_line_paragraphs(self):
-        self.assertEqual(run("One.\nSpam. X.\nTwo.", "spam", paragraphs=True, line_paragraphs=True), "One.\nTwo.")
+        self.assertEqual(run("One.\nSpam. X.\nTwo.", "spam", unit="paragraph", line_paragraphs=True), "One.\nTwo.")
+
+    def test_just_the_word(self):
+        for text, expected in [
+            ("I hate spam a lot.", "I hate a lot."),
+            ("I hate spam.", "I hate."),
+            ("Spam is bad.", "is bad."),
+            ("Eggs, spam, ham.", "Eggs, ham."),
+            ("Eggs, spam.", "Eggs."),
+            ("Spam, eggs.", "eggs."),
+            ("Eggs. Spam! Ham.", "Eggs. Ham."),
+            ("Hate spam\nand ham", "Hate\nand ham"),
+            ("Hi\nspam and ham", "Hi\nand ham"),
+            ("- eggs\n- spam\n- milk", "- eggs\n- milk"),
+            ("spam spam eggs", "eggs"),
+            ("One.\n\nSpam!\n\nTwo.\n", "One.\n\nTwo.\n"),
+            ("Spam", ""),
+            ('He said "spam" twice.', 'He said "" twice.'),
+        ]:
+            with self.subTest(text):
+                self.assertEqual(run(text, "spam", unit="word"), expected)
+        self.assertEqual(run("A free\ntrial today.", "free trial", unit="word"), "A today.")
+        self.assertEqual(run("A category.", "cat", unit="word", partial=True), "A egory.")
+
+    def test_just_the_word_overlapping_phrases(self):
+        result = filter_text("Get a free trial now.", ["free trial", "trial now"], unit="word")
+        self.assertEqual(result.text, "Get a.")
+        self.assertEqual([(r.text, r.phrases) for r in result.removed], [("free trial now", ["free trial", "trial now"])])
 
     def test_no_match_or_no_phrases_changes_nothing(self):
         text = "  A.  B.\n\n\n C. \n\n"
@@ -84,6 +111,8 @@ class CliTests(unittest.TestCase):
             self.assertEqual(out.read_bytes(), b"Keep.\r\n\r\nKeep too.\r\n")
             self.assertEqual(self.cli(src, "-w", "spam", "-o", src), 1)
             self.assertEqual(self.cli(src), 1)
+            self.assertEqual(self.cli(src, "-w", "spam", "-j", "-o", out), 0)
+            self.assertEqual(out.read_bytes(), b"Keep.\r\n\r\nHam. Keep too.\r\n")
 
 
 if __name__ == "__main__":
