@@ -1,11 +1,12 @@
-"""Text Filter — remove sentences or paragraphs that contain chosen words.
+"""Text Filter — remove chosen words, or the sentences or paragraphs with them.
 
 Run with no arguments to open the GUI:
     python text_filter.py
 
 Or use the command line:
     python text_filter.py -w "free trial" -w casino -o clean.txt article.txt
-    (add --paragraphs to remove whole paragraphs instead of single sentences)
+    (add --paragraphs to remove whole paragraphs, or --just-word to remove
+    only the word or phrase itself)
 """
 
 from __future__ import annotations
@@ -89,10 +90,48 @@ def split_sentences(text: str) -> list[tuple[int, int]]:
     return list(zip(edges, edges[1:]))
 
 
-def filter_text(text: str, phrases: list[str], *, paragraphs: bool = False,
+def cut_words(para: str, hits: list[tuple[int, int, str]]) -> tuple[str, list[tuple[int, int, list[str]]]]:
+    """Cut only the matches out of para, tidying the spaces and commas around them."""
+    merged: list[tuple[int, int, list[str]]] = []
+    for start, end, name in sorted(hits):
+        if merged and start < merged[-1][1]:         # overlapping phrases
+            s, e, names = merged[-1]
+            merged[-1] = (s, max(e, end), names if name in names else names + [name])
+        else:
+            merged.append((start, end, [name]))
+    kept, pos = "", 0
+    for start, end, _names in merged:
+        kept += para[pos:max(start, pos)]
+        pos = max(end, pos)
+        line = kept[kept.rfind("\n") + 1:]
+        line_empty = re.fullmatch(rf"(?:{LIST_MARKER})?[ \t]*", line) is not None
+        mark = re.compile(r"[,;:.!?…]+(?=[\s\"'”’)\]]|$)").match(para, pos)
+        if mark:
+            before = kept.rstrip(" \t")
+            if line_empty or before.endswith((".", "!", "?", "…")) or (
+                    before.endswith((",", ";", ":")) and mark.group()[0] in ",;:"):
+                pos = mark.end()                     # "a, X, b" -> "a, b"
+            else:
+                kept = before.rstrip(",;:")          # "a, X." -> "a."
+        if pos == len(para) or para[pos] == "\n":
+            if line_empty:                           # nothing left on this line
+                kept = kept[:len(kept) - len(line)]
+                pos += 1
+            else:
+                kept = kept.rstrip(" \t")
+        elif not kept or kept[-1].isspace():
+            while pos < len(para) and para[pos] in " \t":
+                pos += 1
+    return kept + para[pos:], merged
+
+
+def filter_text(text: str, phrases: list[str], *, unit: str = "sentence",
                 match_case: bool = False, partial: bool = False,
                 line_paragraphs: bool = False) -> Result:
-    """Remove every sentence (or paragraph) of text containing any phrase."""
+    """Remove every unit of text containing any phrase.
+
+    unit is "sentence", "paragraph", or "word" to remove only the phrase itself.
+    """
     text = text.replace("\r\n", "\n").replace("\r", "\n")
     patterns = [(p.strip(), compile_phrase(p, match_case, partial))
                 for p in dict.fromkeys(phrases) if p.strip()]
@@ -103,8 +142,13 @@ def filter_text(text: str, phrases: list[str], *, paragraphs: bool = False,
     for number, (start, end) in enumerate(spans):
         para = text[start:end]
         hits = [(m.start(), m.end(), name) for name, pat in patterns for m in pat.finditer(para)]
-        pieces = [(0, len(para))] if paragraphs else split_sentences(para)
         kept = ""
+        if unit == "word":
+            kept, cuts = cut_words(para, hits)
+            result.removed += [Removed(start + s, start + e, para[s:e], names) for s, e, names in cuts]
+            pieces = []
+        else:
+            pieces = [(0, len(para))] if unit == "paragraph" else split_sentences(para)
         for s, e in pieces:
             found = list(dict.fromkeys(name for hs, he, name in hits if hs < e and he > s))
             piece = para[s:e]
@@ -176,7 +220,7 @@ def run_gui() -> None:
             self.minsize(760, 480)
             self.crlf = False
             self.pending: str | None = None
-            self.paragraphs = tk.BooleanVar(value=False)
+            self.unit = tk.StringVar(value="sentence")
             self.match_case = tk.BooleanVar(value=False)
             self.partial = tk.BooleanVar(value=False)
             self.line_paragraphs = tk.BooleanVar(value=False)
@@ -208,8 +252,9 @@ def run_gui() -> None:
                 ttk.Button(row, text=label, command=command).pack(side="left", expand=True, fill="x")
 
             ttk.Label(side, text="What to remove").pack(anchor="w", pady=(8, 0))
-            for label, value in (("The sentence", False), ("The entire paragraph", True)):
-                ttk.Radiobutton(side, text=label, variable=self.paragraphs, value=value,
+            for label, value in (("Just the word or phrase", "word"), ("The sentence", "sentence"),
+                                 ("The entire paragraph", "paragraph")):
+                ttk.Radiobutton(side, text=label, variable=self.unit, value=value,
                                 command=self.refresh).pack(anchor="w")
             ttk.Label(side, text="Options").pack(anchor="w", pady=(8, 0))
             for label, var in (("Match upper/lower case", self.match_case),
@@ -284,7 +329,7 @@ def run_gui() -> None:
                 self.pending = None
             text = self.source.get("1.0", "end-1c")
             self.result = filter_text(
-                text, list(self.listbox.get(0, "end")), paragraphs=self.paragraphs.get(),
+                text, list(self.listbox.get(0, "end")), unit=self.unit.get(),
                 match_case=self.match_case.get(), partial=self.partial.get(),
                 line_paragraphs=self.line_paragraphs.get())
             self.source.tag_remove("removed", "1.0", "end")
@@ -299,7 +344,7 @@ def run_gui() -> None:
             elif not self.listbox.size():
                 self.status.set("Add a word or phrase to remove.")
             else:
-                self.status.set(summary(self.result, self.paragraphs.get()))
+                self.status.set(summary(self.result, self.unit.get()))
 
         def open_file(self) -> None:
             path = filedialog.askopenfilename(title="Open text file", filetypes=text_types)
@@ -341,10 +386,11 @@ def run_gui() -> None:
 
 # ---------------------------------------------------------------- CLI
 
-def summary(result: Result, paragraphs: bool) -> str:
+def summary(result: Result, unit: str) -> str:
     count = len(result.removed)
-    unit = "paragraph" if paragraphs else "sentence"
-    return f"Removed {count} {unit}{'' if count == 1 else 's'}."
+    one, many = {"word": ("match", "matches"), "sentence": ("sentence", "sentences"),
+                 "paragraph": ("paragraph", "paragraphs")}[unit]
+    return f"Removed {count} {one if count == 1 else many}."
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -353,15 +399,18 @@ def main(argv: list[str] | None = None) -> int:
         run_gui()
         return 0
     parser = argparse.ArgumentParser(
-        description="Remove sentences or paragraphs that contain chosen words or phrases.")
+        description="Remove chosen words or phrases, or the sentences or paragraphs that contain them.")
     parser.add_argument("input", help="text file to filter, or - to read standard input")
     parser.add_argument("-w", "--word", action="append", default=[], metavar="PHRASE",
                         help="word or phrase to remove (repeat for more)")
     parser.add_argument("-f", "--words-file", action="append", default=[], metavar="FILE",
                         help="file with one word or phrase per line")
     parser.add_argument("-o", "--output", help="output file (default: print the result)")
-    parser.add_argument("-p", "--paragraphs", action="store_true",
-                        help="remove whole paragraphs instead of sentences")
+    units = parser.add_mutually_exclusive_group()
+    units.add_argument("-p", "--paragraphs", dest="unit", action="store_const", const="paragraph",
+                       default="sentence", help="remove whole paragraphs instead of sentences")
+    units.add_argument("-j", "--just-word", dest="unit", action="store_const", const="word",
+                       default="sentence", help="remove only the word or phrase itself")
     parser.add_argument("--match-case", action="store_true", help="treat upper and lower case as different")
     parser.add_argument("--partial", action="store_true", help='also match inside longer words ("cat" in "category")')
     parser.add_argument("--line-paragraphs", action="store_true",
@@ -378,7 +427,7 @@ def main(argv: list[str] | None = None) -> int:
         if args.output and args.input != "-" and Path(args.output).resolve() == Path(args.input).resolve():
             raise ValueError("The output file must be different from the input file")
         text = decode_text(sys.stdin.buffer.read()) if args.input == "-" else read_text(args.input)
-        result = filter_text(text, phrases, paragraphs=args.paragraphs, match_case=args.match_case,
+        result = filter_text(text, phrases, unit=args.unit, match_case=args.match_case,
                              partial=args.partial, line_paragraphs=args.line_paragraphs)
         if args.output:
             write_text(args.output, result.text, "\r\n" in text)
@@ -391,7 +440,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.show_removed:
         for r in result.removed:
             print(f"[{', '.join(r.phrases)}] {' '.join(r.text.split())}", file=sys.stderr)
-    print(summary(result, args.paragraphs), file=sys.stderr)
+    print(summary(result, args.unit), file=sys.stderr)
     return 0
 
 
